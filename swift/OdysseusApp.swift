@@ -24,8 +24,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     var childWindows: [NSWindow] = []
     var downloadWindows: [ObjectIdentifier: NSWindow] = [:]
     
-    let defaultPort = 7860
-    var port: Int = 7860
+    var ownPort = 7860  // where this app starts its own server
+    var port: Int = 7860  // the server the window is showing
     var appURL: URL {
         return URL(string: "http://127.0.0.1:\(port)")!
     }
@@ -40,8 +40,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let envPortStr = ProcessInfo.processInfo.environment["ODYSSEUS_PORT"],
            let envPort = Int(envPortStr) {
-            self.port = envPort
+            self.ownPort = envPort
         }
+        self.port = currentServerPort(repoDir: repoDir)
 
         setupMenuBar()
         setupWindow()
@@ -148,20 +149,66 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    /// Open the server that already holds the data folder (usually the Docker copy);
+    /// start our own only when nothing holds it.
     func checkOrStartServer() {
-        // First check if server is already running on port
+        if let claim = InstanceClaim.live(repoDir: repoDir) {
+            if claim.stopping {
+                statusLabel.stringValue = "Waiting for the previous server to stop..."
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.checkOrStartServer() }
+                return
+            }
+            usePort(claim.port)
+            statusLabel.stringValue = "Connecting to Odysseus in \(claim.holder) on port \(claim.port)..."
+            waitForRunningServer(attemptsLeft: 90)
+            return
+        }
+        // No claim: still reuse a server that answers on our port.
+        usePort(ownPort)
         probeServer { [weak self] running in
-            guard let self = self else { return }
-            if running {
-                DispatchQueue.main.async {
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if running {
                     self.loadAppUI()
-                }
-            } else {
-                DispatchQueue.main.async {
+                } else {
                     self.spawnBackendServer()
                 }
             }
         }
+    }
+
+    /// Another server holds the data folder: wait until it answers. If its claim
+    /// goes stale meanwhile, decide again.
+    func waitForRunningServer(attemptsLeft: Int) {
+        probeServer { [weak self] ready in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if ready {
+                    self.loadAppUI()
+                } else if InstanceClaim.live(repoDir: self.repoDir)?.port != self.port {
+                    self.checkOrStartServer()
+                } else if attemptsLeft > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        self.waitForRunningServer(attemptsLeft: attemptsLeft - 1)
+                    }
+                } else {
+                    self.showProblem("A server holds the data folder but port \(self.port) is not answering.")
+                }
+            }
+        }
+    }
+
+    func usePort(_ newPort: Int) {
+        port = newPort
+        menuBar?.port = newPort
+    }
+
+    func showProblem(_ message: String) {
+        statusLabel.stringValue = message
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        retryButton.title = "Retry"
+        retryButton.isHidden = false
     }
 
     func probeServer(completion: @escaping (Bool) -> Void) {
@@ -262,10 +309,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         }
     }
 
-    /// The server exited during startup: show why, from the end of its log.
-    /// The usual cause is another Odysseus server (the Docker copy) already
-    /// using the data folder.
+    /// Our server exited during startup. If another one took the data folder
+    /// meanwhile, open it; otherwise show why, from the end of the log.
     func showServerStopped() {
+        serverProcess = nil
+        if InstanceClaim.live(repoDir: repoDir) != nil {
+            checkOrStartServer()
+            return
+        }
         let logPath = "\(repoDir)/logs/odysseus-app.log"
         var reason = "The Odysseus server stopped during startup."
         if let handle = FileHandle(forReadingAtPath: logPath) {
@@ -278,40 +329,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                 reason = String(line[range.upperBound...])
             }
         }
-        statusLabel.stringValue = "\(reason)\nLog: \(logPath)"
-        spinner.stopAnimation(nil)
-        spinner.isHidden = true
-        if reason.contains("Docker") || reason.contains("docker compose stop") {
-            retryButton.title = "Stop Docker & Retry"
-        } else {
-            retryButton.title = "Retry"
-        }
-        retryButton.isHidden = false
+        showProblem("\(reason)\nLog: \(logPath)")
     }
 
     @objc func didClickRetry() {
         retryButton.isHidden = true
         spinner.isHidden = false
         spinner.startAnimation(nil)
-        statusLabel.stringValue = "Stopping conflicting servers and retrying..."
-
-        DispatchQueue.global().async { [weak self] in
-            guard let self = self else { return }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            proc.arguments = ["docker", "compose", "stop", "odysseus"]
-            proc.currentDirectoryURL = URL(fileURLWithPath: self.repoDir)
-            var env = ProcessInfo.processInfo.environment
-            let toolPaths = ["/opt/homebrew/bin", "/usr/local/bin", "\(NSHomeDirectory())/.local/bin"]
-            env["PATH"] = (toolPaths + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
-            proc.environment = env
-            try? proc.run()
-            proc.waitUntilExit()
-
-            DispatchQueue.main.async {
-                self.checkOrStartServer()
-            }
-        }
+        statusLabel.stringValue = "Retrying..."
+        checkOrStartServer()
     }
 
     func loadAppUI() {

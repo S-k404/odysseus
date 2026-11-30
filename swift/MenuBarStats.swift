@@ -462,7 +462,7 @@ final class MenuBarStats: NSObject {
     private var lastFrame = Date()
     private var outsideClickMonitor: Any?
     private var ticks = 0
-    private let port: Int
+    var port: Int { didSet { model.stats.port = port } }  // changes when the app attaches to another server
     private let repoDir: String
     private let onOpen: () -> Void
     private let onQuit: () -> Void
@@ -529,9 +529,10 @@ final class MenuBarStats: NSObject {
             }
         }
         if doRunner {
+            let port = self.port
             runnerQueue.async { [weak self] in
                 guard let self = self else { return }
-                let runner = StatsProvider.readRunner(port: self.port)
+                let runner = StatsProvider.readRunner(port: port)
                 DispatchQueue.main.async {
                     var stats = self.model.stats
                     stats.merge(runner)

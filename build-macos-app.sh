@@ -2,6 +2,7 @@
 # Build a native macOS app + .dmg for Odysseus.
 #
 #   ./build-macos-app.sh
+#   ODYSSEUS_NO_INSTALL=1 ./build-macos-app.sh   # build into dist/ only
 #
 # Produces:
 #   dist/Odysseus.app   — Native macOS desktop application (Swift WKWebView + backend launcher)
@@ -71,7 +72,7 @@ SWIFT_SRC="$REPO_DIR/swift/OdysseusApp.swift"
 if command -v swiftc >/dev/null 2>&1 && [ -f "$SWIFT_SRC" ]; then
   echo "  compiling native macOS desktop binary (Swift + WKWebView + menu bar stats)..."
   swiftc -O -framework Cocoa -framework WebKit -framework SwiftUI \
-    "$REPO_DIR/swift/OdysseusApp.swift" "$REPO_DIR/swift/MenuBarStats.swift" "$REPO_DIR/swift/MenuBarView.swift" "$REPO_DIR/swift/MemoryFreer.swift" "$REPO_DIR/swift/main.swift" \
+    "$REPO_DIR/swift/OdysseusApp.swift" "$REPO_DIR/swift/MenuBarStats.swift" "$REPO_DIR/swift/MenuBarView.swift" "$REPO_DIR/swift/MemoryFreer.swift" "$REPO_DIR/swift/InstanceClaim.swift" "$REPO_DIR/swift/main.swift" \
     -o "$APP/Contents/MacOS/$APP_NAME"
 else
   # No Swift toolchain: fall back to a shell launcher that opens the UI in a
@@ -176,11 +177,15 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 # ── Install to /Applications ──
-echo "Installing to /Applications/$APP_NAME.app"
-rm -rf "/Applications/$APP_NAME.app"
-cp -R "$APP" "/Applications/$APP_NAME.app"
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep -s - "/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
+if [ "${ODYSSEUS_NO_INSTALL:-}" = "1" ]; then
+  echo "Not installing (ODYSSEUS_NO_INSTALL=1); the app is in $APP"
+else
+  echo "Installing to /Applications/$APP_NAME.app"
+  rm -rf "/Applications/$APP_NAME.app"
+  cp -R "$APP" "/Applications/$APP_NAME.app"
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep -s - "/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
+  fi
 fi
 
 # ── .dmg (drag-to-Applications) ──
@@ -194,9 +199,13 @@ hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DIST/
 rm -rf "$STAGE"
 
 echo ""
-echo "✔ Odysseus for macOS is built and installed!"
-echo "  Installed App: /Applications/$APP_NAME.app"
+if [ "${ODYSSEUS_NO_INSTALL:-}" = "1" ]; then
+  echo "✔ Odysseus for macOS is built (not installed)."
+else
+  echo "✔ Odysseus for macOS is built and installed!"
+  echo "  Installed App: /Applications/$APP_NAME.app"
+fi
 echo "  Dist App:      $APP"
 echo "  Dist DMG:      $DIST/$APP_NAME.dmg"
 echo ""
-echo "Launch Odysseus: open '/Applications/$APP_NAME.app'"
+[ "${ODYSSEUS_NO_INSTALL:-}" = "1" ] || echo "Launch Odysseus: open '/Applications/$APP_NAME.app'"

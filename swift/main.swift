@@ -4,13 +4,23 @@
 // item would show (stats and menu rows) and exits, so it can be checked without a UI;
 // `--render-menubar <dir>` writes PNGs of the card and icon;
 // `--menubar-unload-all` unloads the chat models directly; `--menubar-optimise` does what "Optimise memory" does;
-// `--menubar-heavy-apps` lists the other apps "Free more memory" would offer to quit.
+// `--menubar-heavy-apps` lists the other apps "Free more memory" would offer to quit;
+// `--server-target` says which server the app would open or whether it would start its own.
 //
 
 import Cocoa
 
+if CommandLine.arguments.contains("--server-target") {
+    if let claim = InstanceClaim.live(repoDir: resolveRepoDir()) {
+        print("attach \(claim.url) (\(claim.runtime)\(claim.stopping ? ", stopping" : ""))")
+    } else {
+        print("start own server on port \(currentServerPort(repoDir: resolveRepoDir())) unless one answers there")
+    }
+    exit(0)
+}
+
 if CommandLine.arguments.contains("--dump-menubar") {
-    let port = Int(ProcessInfo.processInfo.environment["ODYSSEUS_PORT"] ?? "") ?? 7860
+    let port = currentServerPort(repoDir: resolveRepoDir())
     let sampler = SystemSampler()
     _ = sampler.cpuPercent()  // prime, so the second reading has a CPU figure
     Thread.sleep(forTimeInterval: 0.4)
@@ -32,7 +42,7 @@ if CommandLine.arguments.contains("--dump-menubar") {
 
 // --render-menubar <dir>: write PNGs of the menu bar card (first click, details, dark and light) and the icon.
 if let at = CommandLine.arguments.firstIndex(of: "--render-menubar"), at + 1 < CommandLine.arguments.count {
-    let port = Int(ProcessInfo.processInfo.environment["ODYSSEUS_PORT"] ?? "") ?? 7860
+    let port = currentServerPort(repoDir: resolveRepoDir())
     let sampler = SystemSampler()
     _ = sampler.cpuPercent()
     Thread.sleep(forTimeInterval: 0.4)
@@ -54,7 +64,7 @@ if CommandLine.arguments.contains("--menubar-unload-all") {
 
 // --menubar-optimise: what the card's "Optimise memory" does (server endpoint, else direct unload).
 if CommandLine.arguments.contains("--menubar-optimise") {
-    let port = Int(ProcessInfo.processInfo.environment["ODYSSEUS_PORT"] ?? "") ?? 7860
+    let port = currentServerPort(repoDir: resolveRepoDir())
     print(StatsProvider.optimise(port: port))
     exit(0)
 }
