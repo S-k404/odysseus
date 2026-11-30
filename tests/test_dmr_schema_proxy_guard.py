@@ -17,13 +17,9 @@ import pytest
 
 from src import dmr_admission as adm
 
-_CANDIDATES = [
-    Path(os.environ.get("DMR_SCHEMA_PROXY", "")),
-    Path.home() / "Documents/Docker/llm-proxy/dmr_schema_proxy.py",
-    Path.home() / ".local/bin/dmr_schema_proxy.py",
-]
-PROXY = next((p for p in _CANDIDATES if p.is_file()), None)
-pytestmark = pytest.mark.skipif(PROXY is None, reason="dmr_schema_proxy.py is not on this machine")
+REPO_PROXY = Path(__file__).resolve().parent.parent / "scripts/dev/dmr_schema_proxy.py"
+INSTALLED_PROXY = Path.home() / ".local/bin/dmr_schema_proxy.py"
+PROXY = Path(os.environ.get("DMR_SCHEMA_PROXY") or REPO_PROXY)
 
 GGUF_8B = {"qwen3.block_count": "36", "qwen3.attention.head_count_kv": "8", "qwen3.attention.key_length": "128"}
 
@@ -200,3 +196,47 @@ def test_the_installed_copy_of_the_guard_matches_this_checkout():
     for name in ("dmr_admission.py", "ram_math.py", "memory_guard.py"):
         assert (installed / name).read_text() == (repo / name).read_text(), (
             f"{name} differs from the copy the proxy uses: run scripts/dev/install_dmr_guard.sh --restart")
+
+
+def test_the_installed_proxy_matches_this_checkout():
+    if not INSTALLED_PROXY.is_file():
+        pytest.skip("the proxy is not installed (scripts/dev/install_dmr_guard.sh)")
+    assert INSTALLED_PROXY.read_text() == REPO_PROXY.read_text(), (
+        "the installed proxy differs: run scripts/dev/install_dmr_guard.sh --restart")
+
+
+def _messages(port, model="small:8b", path="/v1/messages?beta=true"):
+    tool = {"name": "Grep", "description": "search", "input_schema": {
+        "type": "object",
+        "properties": {"q": {"type": "string", "pattern": "[a-z]+", "maxLength": 65536},
+                       "n": {"type": "string", "pattern": "^[0-9]+$"}}}}
+    body = {"model": model, "system": "private system prompt", "tools": [tool],
+            "messages": [{"role": "user", "content": "hi"}]}
+    if "count_tokens" not in path:
+        body["max_tokens"] = 64
+    return body, _chat(port, path=path, raw=json.dumps(body))
+
+
+@pytest.mark.parametrize("path", ["/v1/messages?beta=true", "/v1/messages/count_tokens?beta=true"])
+def test_messages_requests_get_their_tool_schemas_cleaned_and_nothing_else(stack, path):
+    runner, port, home = stack
+    sent, (status, _, _) = _messages(port, path=path)
+    assert status == 200
+    got = next(c[2] for c in runner.calls if c[0] == "POST" and c[1] == path)
+    cleaned = got["tools"][0]["input_schema"]["properties"]
+    assert cleaned["q"] == {"type": "string"} and cleaned["n"]["pattern"] == "^[0-9]+$"
+    sent["tools"][0]["input_schema"]["properties"]["q"] = {"type": "string"}
+    assert got == sent  # no max_tokens, no chat_template_kwargs, text untouched
+    last = (home / "Library/Logs/dmr-schema-proxy-last-request.json").read_text()
+    assert "private system prompt" not in last and '"hi"' not in last
+
+
+@pytest.mark.parametrize("path", ["/v1/messages?beta=true", "/v1/messages/count_tokens"])
+def test_a_model_that_cannot_fit_is_refused_on_the_messages_api_too(stack, path):
+    runner, port, _ = stack
+    runner.available = 11.5
+    _, (status, headers, body) = _messages(port, model="big:35b", path=path)
+    answer = json.loads(body)
+    assert status == 503 and headers.get("Retry-After") == "30"
+    assert answer["type"] == "error" and "needs about 17 GB" in answer["error"]["message"]
+    assert not any(c[0] == "POST" and "messages" in c[1] for c in runner.calls)

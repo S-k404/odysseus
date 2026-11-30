@@ -13,6 +13,10 @@ where it deletes from tools[*].function.parameters and response_format.json_sche
     "Failed to initialize samplers: failed to parse grammar"; n8n's agent-builder tools use 65536)
 Anchored patterns, small bounds and every other field are left alone.
 
+The Anthropic API (POST .../v1/messages and .../v1/messages/count_tokens, used by claude-local) gets the same
+cleaning on tools[*].input_schema and the same memory guard, with errors in Anthropic's shape. Nothing else in
+those requests is changed: no max_tokens or chat_template_kwargs is added.
+
 It also adds `max_tokens` (DEFAULT_MAX_TOKENS) to a chat request that sets neither max_tokens nor
 max_completion_tokens: n8n's Assistant sets no cap, and on 2026-11-04 the 35B looped on "</parameter>" for
 ~23,000 tokens (about six minutes) until stopped by hand.
@@ -29,9 +33,9 @@ request is saved in full, INCLUDING messages, to ~/Library/Logs/dmr-schema-proxy
 
 Logs one JSON line per rewritten request to ~/Library/Logs/dmr-schema-proxy.log: time, path, model,
 and which tool/schema path lost which key/value. Message content is never logged.
-Also keeps the last chat request WITHOUT its messages (tools, params as received, before rewriting) in
+Also keeps the last chat request WITHOUT its messages or system prompt (tools, params as received, before rewriting) in
 ~/Library/Logs/dmr-schema-proxy-last-request.json so a failing tool set can be replayed.
-Memory guard (2026-11-04): before a chat/completions request for a model that is NOT loaded yet, it asks
+Memory guard (2026-11-04): before a completions or messages request for a model that is NOT loaded yet, it asks
 Odysseus's admission check (src/dmr_admission.py, installed under ~/.local/share/dmr-guard; same rules and
 reserve as Odysseus's own guard): the model must fit in free memory (counting what unloading the others gives back), other models are
 unloaded first so only one big model is resident, and a model that is mid-reply is waited for (up to 60 s),
@@ -56,7 +60,9 @@ UP = int(sys.argv[2]) if len(sys.argv) > 2 else 12434
 # launchd job from that folder until someone approves a privacy prompt, and this process froze on it.
 GUARD_LIB = os.environ.get("DMR_GUARD_LIB", os.path.expanduser("~/.local/share/dmr-guard"))
 GUARD_OFF_FLAG = os.path.expanduser("~/.local/share/dmr-guard.off")
-GUARDED_PATHS = ("/chat/completions", "/completions")
+MESSAGES_PATHS = ("/v1/messages", "/v1/messages/count_tokens")  # the Anthropic API
+GUARDED_PATHS = ("/chat/completions", "/completions") + MESSAGES_PATHS
+CONTENT_KEYS = ("messages", "system")  # conversation text: never written to the last-request file
 try:
     sys.path.append(GUARD_LIB)  # appended, not inserted: nothing in there may shadow anything else
     from src import dmr_admission
@@ -119,7 +125,7 @@ def capture(j):
         pass
 
 
-def sanitize(body):
+def sanitize(body, anthropic=False):
     """Return (body_bytes, notes). notes = {"model", "removed": [...], "max_tokens": injected or None, "thinking_off": bool}.
     The body is returned untouched when nothing was changed."""
     try:
@@ -129,21 +135,22 @@ def sanitize(body):
     capture(j)
     try:
         with open(LAST, "w") as f:
-            json.dump({k: v for k, v in j.items() if k != "messages"}, f)
+            json.dump({k: v for k, v in j.items() if k not in CONTENT_KEYS}, f)
     except Exception:
         pass
     removed = []
     for i, t in enumerate(j.get("tools") or []):
-        fn = (t or {}).get("function") or {}
-        strip_unsupported(fn.get("parameters"), f"tool:{fn.get('name', i)}", removed)
+        tool = t if isinstance(t, dict) else {}
+        fn, key = (tool, "input_schema") if anthropic else (tool.get("function") or {}, "parameters")
+        strip_unsupported(fn.get(key), f"tool:{fn.get('name', i)}", removed)
     rf = j.get("response_format")
     if isinstance(rf, dict):
         strip_unsupported((rf.get("json_schema") or {}).get("schema"), "response_format", removed)
     injected = None
-    if j.get("max_tokens") is None and j.get("max_completion_tokens") is None:
+    if not anthropic and j.get("max_tokens") is None and j.get("max_completion_tokens") is None:
         j["max_tokens"] = injected = DEFAULT_MAX_TOKENS
     thinking_off = False
-    if DISABLE_THINKING and "chat_template_kwargs" not in j:
+    if not anthropic and DISABLE_THINKING and "chat_template_kwargs" not in j:
         j["chat_template_kwargs"] = {"enable_thinking": False}
         thinking_off = True
     notes = {"model": j.get("model"), "removed": removed, "max_tokens": injected, "thinking_off": thinking_off}
@@ -188,8 +195,10 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
 
-    def _refuse(self, message):
-        payload = json.dumps({"error": {"message": message, "type": "insufficient_memory", "code": "insufficient_memory"}}).encode()
+    def _refuse(self, message, anthropic=False):
+        error = {"message": message, "type": "insufficient_memory", "code": "insufficient_memory"}
+        answer = {"type": "error", "error": {"type": "api_error", "message": message}} if anthropic else {"error": error}
+        payload = json.dumps(answer).encode()
         self.send_response(503)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -201,14 +210,16 @@ class H(BaseHTTPRequestHandler):
 
     def _go(self):
         body = self._read_body()
-        if self.command == "POST" and self.path.split("?")[0].endswith("/chat/completions") and body:
-            body, notes = sanitize(body)
+        route = self.path.split("?")[0]
+        anthropic = route.endswith(MESSAGES_PATHS)
+        if self.command == "POST" and (anthropic or route.endswith("/chat/completions")) and body:
+            body, notes = sanitize(body, anthropic)
             if notes["removed"] or notes["max_tokens"] or notes["thinking_off"]:
                 log({"path": self.path, **notes})
-        if self.command == "POST" and self.path.split("?")[0].endswith(GUARDED_PATHS) and body:
+        if self.command == "POST" and route.endswith(GUARDED_PATHS) and body:
             reason = guard_message(body)
             if reason:
-                self._refuse(reason)
+                self._refuse(reason, anthropic)
                 return
         for attempt in range(2):
             try:
