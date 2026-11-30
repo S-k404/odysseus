@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 WAIT_S = 60.0       # how long a request waits for a busy model to finish before it is refused
 POLL_S = 1.0
+UNLOAD_MIN_S = 5.0  # an unload asked for at the very end of the wait still gets this long to answer
 SETTLE_TRIES = 8    # after an unload: seconds to wait for the runner to hand its memory back
 SETTLE_QUIET_GB = 0.15
 
@@ -181,15 +182,16 @@ def gate(
                         return f"Cannot load {model}: previous model(s) ({', '.join(d.unload)}) could not be unloaded."
                     sleep(POLL_S)
                     continue
-                unloads += 1
-                logger.info("[dmr-admission] unloading %s before loading %s", ", ".join(d.unload), model)
-                res = post(f"{upstream}/engines/unload", {"models": d.unload})
+                res = post(f"{upstream}/engines/unload", {"models": d.unload},
+                           timeout=max(UNLOAD_MIN_S, deadline - clock()))
                 if isinstance(res, dict) and res.get("unloaded_runners") == 0:
-                    # Model is currently busy generating; wait for it rather than failing open
+                    # Mid-reply: wait and ask again. Only unloads that did something count towards the two above.
                     if clock() >= deadline:
                         return f"{', '.join(d.unload)} is still generating and {model} needs its memory; try again in a moment."
                     sleep(POLL_S)
                     continue
+                unloads += 1
+                logger.info("[dmr-admission] unloaded %s before loading %s", ", ".join(d.unload), model)
                 _settle(snapshot, sleep)
                 continue
             if clock() >= deadline:  # wait

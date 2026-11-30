@@ -109,7 +109,7 @@ class Runner:
 
     def __init__(self, ps, available, handed_back=0.0):
         self.ps, self.available, self.handed_back = ps, available, handed_back
-        self.posted, self.slept = [], 0
+        self.posted, self.slept, self.now = [], 0, 0.0
 
     def get(self, url, timeout=3.0):
         if url.endswith("/engines/ps"):
@@ -129,10 +129,14 @@ class Runner:
 
     def sleep(self, seconds):
         self.slept += 1
+        self.now += seconds  # the guard's waiting moves the clock, so no test can wait on a stopped one
+
+    def clock(self):
+        return self.now
 
     def gate(self, model="big:35b", **kw):
         return adm.gate(model, URL, get=self.get, post=self.post, snapshot=self.snapshot, sleep=self.sleep,
-                        clock=kw.pop("clock", None) or (lambda: 0.0), **kw)
+                        clock=kw.pop("clock", self.clock), **kw)
 
 
 @pytest.fixture(autouse=True)
@@ -178,8 +182,55 @@ def test_a_runner_that_will_not_let_go_does_not_hold_the_request_forever():
             self.posted.append(body)
 
     runner = Stubborn(_ps("small:8b"), available=12.0)
-    assert runner.gate() is None
+    message = runner.gate()
+    assert message and "could not be unloaded" in message  # refused, not loaded next to the one still there
     assert len(runner.posted) == 2
+    assert runner.now <= adm.WAIT_S + adm.POLL_S
+
+
+class Refusing(Runner):
+    """Answers "nothing unloaded" until ``free_at``, while /engines/ps never says the model is busy."""
+
+    free_at = float("inf")
+
+    def post(self, url, body, timeout=60.0):
+        if self.now < self.free_at:
+            self.posted.append(body)
+            return {"unloaded_runners": 0}
+        super().post(url, body, timeout)
+        return {"unloaded_runners": 1}
+
+
+def test_a_refused_unload_is_asked_again_until_the_model_lets_go():
+    runner = Refusing(_ps("small:8b"), available=12.0, handed_back=10.7)
+    runner.free_at = 10.0
+    assert runner.gate() is None
+    assert runner.ps == [] and runner.now < adm.WAIT_S
+
+
+def test_an_unload_refused_for_the_whole_wait_refuses_the_request():
+    runner = Refusing(_ps("small:8b"), available=12.0)
+    message = runner.gate()
+    assert message and "still generating" in message
+    assert runner.now <= adm.WAIT_S + adm.POLL_S
+
+
+@pytest.mark.parametrize("busy_for, allowed", [(0.0, adm.WAIT_S), (50.0, 10.0), (adm.WAIT_S, adm.UNLOAD_MIN_S)])
+def test_the_unload_request_gets_only_the_time_left_to_wait(busy_for, allowed):
+    timeouts = []
+
+    class Timed(Runner):
+        def get(self, url, timeout=3.0):
+            if url.endswith("/engines/ps") and self.ps:
+                self.ps[0]["in_use"] = self.now < busy_for
+            return super().get(url, timeout)
+
+        def post(self, url, body, timeout=None):
+            timeouts.append(timeout)
+            super().post(url, body, timeout)
+
+    assert Timed(_ps("small:8b"), available=12.0, handed_back=10.7).gate() is None
+    assert timeouts == [allowed]
 
 
 def test_the_gate_fails_open():
