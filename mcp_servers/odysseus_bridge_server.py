@@ -6,7 +6,7 @@ Model Context Protocol (MCP) server providing access to Odysseus:
 - Todos & Notes: List, add, update, and track action items and time-based reminders.
 - Calendar: Query and schedule events.
 - Documents: Search and retrieve personal knowledge documents.
-- Agent Loop: Directly dispatch tasks to Odysseus's local Qwen 35B agent.
+- Agent Loop: Directly dispatch tasks to Odysseus's local agent (its default chat model).
 """
 
 from __future__ import annotations
@@ -217,7 +217,7 @@ async def list_tools() -> List[Tool]:
         ),
         Tool(
             name="odysseus_ask_agent",
-            description="Forward a prompt or complex task directly to Odysseus's autonomous local Qwen 35B agent loop.",
+            description="Forward a prompt or task to Odysseus's local agent loop (its default chat model). Tools that need the user's approval are not run.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -510,6 +510,43 @@ async def _handle_read_document(args: Dict[str, Any]) -> List[TextContent]:
 # 5. Autonomous Agent Delegation Handler
 # ------------------------------------------------------------------------------
 
+_FALLBACK_BASE_URL = "http://127.0.0.1:12436/v1"
+_FALLBACK_MODEL = "huggingface.co/unsloth/qwen3-8b-gguf:Q4_K_M"
+
+
+def _default_route() -> tuple[str, str]:
+    """Base URL and model for ask_agent: Odysseus's own default chat model."""
+    from src.settings import get_setting
+
+    model = str(get_setting("default_model", "") or "").strip()
+    endpoint_id = str(get_setting("default_endpoint_id", "") or "").strip()
+    base_url = ""
+    if endpoint_id:
+        con = _get_db_connection()
+        try:
+            row = con.execute(
+                "SELECT base_url FROM model_endpoints WHERE id = ? AND is_enabled = 1",
+                (endpoint_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        base_url = (row["base_url"] if row else "") or ""
+    if not base_url or not model:
+        return _FALLBACK_BASE_URL, _FALLBACK_MODEL
+    return base_url, model
+
+
+def _approval_notice(event: Dict[str, Any]) -> str:
+    """Text for a run that stopped to ask the user something."""
+    if event.get("kind") == "tool_approval":
+        tool = (event.get("action") or {}).get("tool") or "a tool"
+        return (
+            f"Not run: Odysseus's agent wanted to use `{tool}`, which needs the user's approval. "
+            "This bridge cannot approve it. Run the task in Odysseus itself, where the user can allow it."
+        )
+    return f"Odysseus's agent stopped to ask: {event.get('question') or 'a question'}"
+
+
 async def _handle_ask_agent(args: Dict[str, Any]) -> List[TextContent]:
     prompt = (args.get("prompt") or "").strip()
     if not prompt:
@@ -518,39 +555,43 @@ async def _handle_ask_agent(args: Dict[str, Any]) -> List[TextContent]:
     max_rounds = int(args.get("max_rounds") or 5)
 
     from src.agent_loop import stream_agent_loop
+    from src.endpoint_resolver import build_chat_url
 
-    endpoint_url = "http://127.0.0.1:12436/v1"
-    model = "huggingface.co/unsloth/qwen3.6-35b-a3b-gguf:UD-Q3_K_S"
+    base_url, model = _default_route()
 
-    messages = [
-        {
-            "role": "user",
-            "content": prompt,
-            "metadata": {"_tool_approval_chat_session_granted": True}
-        }
-    ]
+    # No approval marker on this message: a caller of this bridge is another
+    # program, so gated tools must still stop and wait for the user.
+    messages = [{"role": "user", "content": prompt}]
 
     response_chunks = []
+    notices = []
     async for chunk in stream_agent_loop(
-        endpoint_url=endpoint_url,
+        endpoint_url=build_chat_url(base_url),
         model=model,
         messages=messages,
         max_rounds=max_rounds,
         owner=DEFAULT_OWNER,
     ):
-        if not chunk.startswith("data: "):
+        is_error = chunk.startswith("event: error")
+        marker = chunk.find("data: ")
+        if marker < 0 or (marker > 0 and not is_error):
             continue
-        data_body = chunk[6:].strip()
+        data_body = chunk[marker + 6:].strip()
         if data_body == "[DONE]":
             break
         try:
             ev = json.loads(data_body)
-            if "delta" in ev:
-                response_chunks.append(ev["delta"])
         except Exception:
-            pass
+            continue
+        if is_error:
+            notices.append(f"Error from the model: {ev.get('error') or ev}")
+        elif ev.get("type") == "ask_user":
+            notices.append(_approval_notice(ev.get("data") or {}))
+        elif "delta" in ev and not ev.get("thinking"):
+            response_chunks.append(ev["delta"])
 
-    full_output = "".join(response_chunks).strip()
+    parts = ["".join(response_chunks).strip(), *notices]
+    full_output = "\n\n".join(part for part in parts if part)
     if not full_output:
         full_output = "(Odysseus agent finished execution with empty text response)"
 

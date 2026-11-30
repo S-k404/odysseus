@@ -47,6 +47,8 @@ services:
       - LLM_HOSTS=${LLM_HOSTS:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-}
+      # Host ports to expose on the container's 127.0.0.1 (see src/host_forward.py).
+      - ODYSSEUS_HOST_FORWARD=${ODYSSEUS_HOST_FORWARD:-}
       - RESEARCH_LLM_ENDPOINT=${RESEARCH_LLM_ENDPOINT:-}
       - HF_TOKEN=${HF_TOKEN:-}
       - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN:-}

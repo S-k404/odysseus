@@ -188,6 +188,23 @@ def builtin_python_env(base_dir: str) -> dict[str, str]:
     return {"PYTHONPATH": os.pathsep.join(parts)}
 
 
+def _saved_server_ids() -> set:
+    """Ids of enabled servers saved by the user. A built-in with the same id is
+    not started: both would share one connection slot, so the saved one wins."""
+    try:
+        from core.database import McpServer, SessionLocal
+
+        db = SessionLocal()
+        try:
+            rows = db.query(McpServer.id).filter(McpServer.is_enabled == True).all()  # noqa: E712
+            return {row[0] for row in rows}
+        finally:
+            db.close()
+    except Exception as e:
+        logger.debug(f"Could not read saved MCP servers: {e}")
+        return set()
+
+
 async def register_builtin_servers(mcp_manager):
     """Connect all built-in MCP servers to the manager."""
     if MCP_DISABLED:
@@ -217,7 +234,11 @@ async def register_builtin_servers(mcp_manager):
         except BaseException as e:
             logger.warning(f"Built-in MCP server {name} error: {type(e).__name__}: {e}")
 
+    saved_ids = _saved_server_ids()
     for server_id, (script, name) in _BUILTIN_SERVERS.items():
+        if server_id in saved_ids:
+            logger.info(f"Built-in MCP server replaced by your saved server with the same id: {name}")
+            continue
         required_env = _BUILTIN_REQUIRES_ENV.get(server_id)
         if required_env and not os.environ.get(required_env, "").strip():
             logger.info(f"Built-in MCP server skipped (set {required_env} to enable): {name}")

@@ -156,6 +156,13 @@ if [ ! -f /app/data/app.db ] || [ ! -f /app/data/auth.json ]; then
     "$GOSU_BIN" "$ODY_USER" "$PYTHON_BIN" /app/setup.py || true
 fi
 
+# Optional: make chosen host ports (model servers, MCP servers) reachable on
+# the container's own 127.0.0.1, so addresses saved by the native Mac app work
+# here too. See src/host_forward.py.
+if [ -n "${ODYSSEUS_HOST_FORWARD:-}" ] && [ -f /app/src/host_forward.py ]; then
+    "$GOSU_BIN" "$ODY_USER" "$PYTHON_BIN" /app/src/host_forward.py &
+fi
+
 # Drop root and run the actual app. `gosu` is preferred over `su` /
 # `sudo` because it cleans up the process tree (no extra shell layer)
 # so signals (SIGTERM from `docker stop`) reach uvicorn directly.
