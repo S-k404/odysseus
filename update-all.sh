@@ -150,8 +150,24 @@ if [ -d "$ODYSSEUS_DIR/.git" ]; then
   if ! is_skipped "odysseus"; then
     (
       cd "$ODYSSEUS_DIR" || exit 1
-      run git pull --autostash --ff-only
-    ) || warn "Odysseus: git pull failed (conflict or diverged branch) — skipping git update"
+      curr_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+      upstream=$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null || echo "")
+      if [ -n "$upstream" ]; then
+        git fetch --quiet 2>/dev/null || true
+        local_hash=$(git rev-parse HEAD 2>/dev/null)
+        remote_hash=$(git rev-parse '@{u}' 2>/dev/null)
+        base_hash=$(git merge-base HEAD '@{u}' 2>/dev/null)
+        if [ "$local_hash" = "$remote_hash" ]; then
+          info "Odysseus ($curr_branch): git repository is up to date"
+        elif [ "$local_hash" = "$base_hash" ]; then
+          run git pull --autostash --ff-only
+        else
+          info "Odysseus ($curr_branch): local branch has diverged from $upstream — skipping git pull"
+        fi
+      else
+        info "Odysseus ($curr_branch): no upstream tracking branch — skipping git pull"
+      fi
+    ) || warn "Odysseus: git check failed — skipping git update"
   else
     warn "Odysseus: in SKIP_PROJECTS — skipping git pull"
   fi
@@ -247,7 +263,7 @@ while IFS='|' read -r c_proj c_dir c_files; do
   fi
 
   is_running=0
-  if [ -n "$(docker ps --filter "label=com.docker.compose.project=$c_proj" -q 2>/dev/null)" ]; then
+  if [ -n "$(docker ps --filter "label=com.docker.compose.project=$c_proj" --filter "status=running" -q 2>/dev/null)" ]; then
     is_running=1
   fi
 
@@ -562,7 +578,7 @@ immich_line=$(printf '%s\n' "$DISCOVERED_PROJECTS" | grep -E '^immich\|')
 if [ -n "$immich_line" ]; then
   IFS='|' read -r im_name im_dir im_files im_run <<< "$immich_line"
 
-  if [ "$im_run" -eq 1 ] && docker ps --filter "label=com.docker.compose.project=immich" --format '{{.Names}}' | grep -qx 'immich_postgres'; then
+  if [ "$im_run" -eq 1 ] && docker ps --filter "label=com.docker.compose.project=immich" --filter "status=running" --format '{{.Names}}' | grep -qx 'immich_postgres'; then
     say "Immich: database backup and container update"
 
     cur_major=$(curl -fsS --max-time 5 http://localhost:2283/api/server/version 2>/dev/null \
